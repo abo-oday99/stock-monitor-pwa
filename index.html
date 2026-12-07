@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
+  <title>مراقب الأسهم</title>
+  <style>
+    body{font-family:system-ui,sans-serif;background:#101827;color:#eef2ff;margin:0;padding:20px}
+    main{max-width:720px;margin:auto}
+    h1{font-size:1.5rem}
+    section{background:#1b2638;padding:16px;border-radius:14px;margin:14px 0}
+    input,button{font:inherit;padding:11px;border-radius:8px;border:1px solid #526078;margin:4px}
+    input{background:#0f1724;color:white;max-width:100%}
+    button{background:#69d3aa;color:#092016;border:0;font-weight:bold}
+    .row{display:flex;flex-wrap:wrap;align-items:center}
+    .muted{color:#b7c2d5;font-size:.9rem}
+    .good{color:#69d3aa}.bad{color:#ff8585}.neutral{color:#ffd166}
+  </style>
+</head>
+<body>
+<main>
+  <h1>مراقب الأسهم</h1>
+  <p class="muted">مؤشرات تعليمية مبنية على شموع 5 دقائق؛ ليست توصية شراء أو بيع.</p>
+
+  <section>
+    <div class="row">
+      <input id="symbol" value="AAPL" aria-label="رمز السهم" placeholder="رمز السهم مثل AAPL">
+      <input id="key" type="password" aria-label="مفتاح Twelve Data" placeholder="مفتاح Twelve Data">
+      <button id="save">حفظ المفتاح على هذا الجهاز</button>
+      <button id="refresh">تحديث</button>
+    </div>
+    <p id="status" class="muted">أدخل مفتاحك واضغط تحديث.</p>
+  </section>
+
+  <section id="results" hidden>
+    <h2 id="title"></h2>
+    <p>آخر سعر: <strong id="price"></strong></p>
+    <p>الإشارة التقديرية: <strong id="signal"></strong></p>
+    <ul id="reasons"></ul>
+    <p id="time" class="muted"></p>
+  </section>
+
+  <p class="muted">التحديث يدوي لتقليل استهلاك رصيد API. لا ينفذ التطبيق صفقات تلقائية.</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+$("key").value = localStorage.getItem("td_key") || "";
+
+$("save").onclick = () => {
+  const key = $("key").value.trim();
+  if (!key) return alert("أدخل المفتاح أولًا.");
+  localStorage.setItem("td_key", key);
+  $("status").textContent = "حُفظ المفتاح على هذا الجهاز.";
+};
+
+function average(values) {
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function ema(values, period) {
+  const alpha = 2 / (period + 1);
+  let result = values[0];
+  return values.map((value, i) => {
+    if (i) result = value * alpha + result * (1 - alpha);
+    return result;
+  });
+}
+
+function calculateRsi(values, period = 14) {
+  if (values.length < period + 1) return null;
+  let gains = 0, losses = 0;
+  for (let i = values.length - period; i < values.length; i++) {
+    const change = values[i] - values[i - 1];
+    if (change > 0) gains += change;
+    else losses -= change;
+  }
+  if (losses === 0) return 100;
+  const relativeStrength = (gains / period) / (losses / period);
+  return 100 - (100 / (1 + relativeStrength));
+}
+
+$("refresh").onclick = async () => {
+  const key = $("key").value.trim();
+  const symbol = $("symbol").value.trim().toUpperCase();
+
+  if (!key || !symbol) {
+    $("status").textContent = "أدخل مفتاح API ورمز السهم.";
+    return;
+  }
+
+  $("status").textContent = "جارٍ جلب البيانات…";
+  $("refresh").disabled = true;
+
+  try {
+    const url = new URL("https://api.twelvedata.com/time_series");
+    url.search = new URLSearchParams({
+      symbol,
+      interval: "5min",
+      outputsize: "100",
+      apikey: key
+    });
+
+    const response = await fetch(url);
+    const data = await response.json();
+
+    if (!response.ok || data.status === "error" || !data.values) {
+      throw new Error(data.message || "تعذر جلب البيانات.");
+    }
+
+    const candles = data.values.slice().reverse();
+    const closes = candles.map(candle => Number(candle.close));
+    const volumes = candles.map(candle => Number(candle.volume || 0));
+    const last = closes.length - 1;
+
+    if (closes.length < 50) {
+      throw new Error("البيانات المستلمة لا تكفي لحساب المؤشرات.");
+    }
+
+    const rsi = calculateRsi(closes);
+    const fastEma = ema(closes, 12);
+    const slowEma = ema(closes, 26);
+    const macd = closes.map((_, i) => fastEma[i] - slowEma[i]);
+    const macdSignal = ema(macd, 9);
+    const ma20 = average(closes.slice(-20));
+    const ma50 = average(closes.slice(-50));
+    const momentum = ((closes[last] / closes[last - 5]) - 1) * 100;
+    const averageVolume = average(volumes.slice(-21, -1));
+    const volumeRatio = averageVolume ? volumes[last] / averageVolume : 0;
+
+    let score = 0;
+    const reasons = [];
+
+    if (momentum > 0) {
+      score++;
+      reasons.push("الزخم إيجابي خلال آخر 5 شموع.");
+    } else {
+      score--;
+      reasons.push("الزخم سلبي خلال آخر 5 شموع.");
+    }
+
+    if (closes[last] > ma20) {
+      score++;
+      reasons.push("السعر أعلى من متوسط 20 شمعة.");
+    } else {
+      score--;
+      reasons.push("السعر أدنى من متوسط 20 شمعة.");
+    }
+
+    if (ma20 > ma50) {
+      score++;
+      reasons.push("متوسط 20 أعلى من متوسط 50.");
+    } else {
+      score--;
+      reasons.push("متوسط 20 أدنى من متوسط 50.");
+    }
+
+    if (macd[last] > macdSignal[last]) {
+      score++;
+      reasons.push("خط MACD أعلى من خط الإشارة.");
+    } else {
+      score--;
+      reasons.push("خط MACD أدنى من خط الإشارة.");
+    }
+
+    if (rsi !== null) {
+      if (rsi >= 50 && rsi < 70) {
+        score++;
+        reasons.push(`مؤشر RSI عند ${rsi.toFixed(1)} ويميل للإيجابية.`);
+      } else if (rsi < 50) {
+        score--;
+        reasons.push(`مؤشر RSI عند ${rsi.toFixed(1)} وأقل من 50.`);
+      } else {
+        reasons.push(`مؤشر RSI عند ${rsi.toFixed(1)}؛ مستوى مرتفع نسبيًا.`);
+      }
+    }
+
+    if (volumeRatio >= 1.5) {
+      reasons.push(`حجم آخر شمعة أعلى من متوسطه بنحو ${volumeRatio.toFixed(1)} مرة.`);
+    } else {
+      reasons.push("حجم التداول لا يظهر ارتفاعًا واضحًا عن متوسطه.");
+    }
+
+    let signal = "محايد";
+    let signalClass = "neutral";
+    if (score >= 3) {
+      signal = "ميل صعودي";
+      signalClass = "good";
+    } else if (score <= -3) {
+      signal = "ميل هبوطي";
+      signalClass = "bad";
+    }
+
+    $("results").hidden = false;
+    $("title").textContent = symbol;
+    $("price").textContent = Number(candles[last].close).toLocaleString("en-US");
+    $("signal").textContent = signal;
+    $("signal").className = signalClass;
+    $("reasons").replaceChildren(
+      ...reasons.map(text => {
+        const item = document.createElement("li");
+        item.textContent = text;
+        return item;
+      })
+    );
+    $("time").textContent = "وقت آخر شمعة: " + candles[last].datetime;
+    $("status").textContent = "تم التحديث. البيانات ليست بثًا لحظيًا مضمونًا.";
+  } catch (error) {
+    $("status").textContent = "خطأ: " + error.message;
+  } finally {
+    $("refresh").disabled = false;
+  }
+};
+</script>
+</body>
+</html>
